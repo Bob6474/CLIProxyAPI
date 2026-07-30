@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
@@ -50,25 +51,65 @@ func isBuiltInSelector(selector Selector) bool {
 }
 
 type requiredAuthKindContextKey struct{}
+type authSelectionEligibilityContextKey struct{}
+
+// CredentialAvailability reports whether a credential may be selected now.
+type CredentialAvailability func(authID string) bool
+
+// credentialAvailabilityByManager retains callbacks without expanding Manager outside this task's ownership.
+var credentialAvailabilityByManager sync.Map
 
 type authSelectionEligibility struct {
 	requiredKind     string
 	disallowFreeAuth bool
+	availability     CredentialAvailability
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
 	return context.WithValue(ctx, requiredAuthKindContextKey{}, requiredKind)
 }
 
-func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
+// SetCredentialAvailability installs the optional credential availability gate.
+func (m *Manager) SetCredentialAvailability(availability CredentialAvailability) {
+	if m == nil {
+		return
+	}
+	if availability == nil {
+		credentialAvailabilityByManager.Delete(m)
+		return
+	}
+	credentialAvailabilityByManager.Store(m, availability)
+}
+
+// authSelectionEligibilityForRequest builds the selection filters for one request.
+func (m *Manager) authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	eligibility := authSelectionEligibility{disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 	}
+	if availability, ok := credentialAvailabilityByManager.Load(m); ok {
+		eligibility.availability, _ = availability.(CredentialAvailability)
+	}
 	return eligibility
 }
 
-func (e authSelectionEligibility) allows(auth *Auth) bool {
+// withAuthSelectionEligibility shares manager filters with the native scheduler.
+func withAuthSelectionEligibility(ctx context.Context, eligibility authSelectionEligibility) context.Context {
+	return context.WithValue(ctx, authSelectionEligibilityContextKey{}, eligibility)
+}
+
+// authSelectionEligibilityFromContext loads manager filters or builds default filters.
+func authSelectionEligibilityFromContext(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
+	if ctx != nil {
+		if eligibility, ok := ctx.Value(authSelectionEligibilityContextKey{}).(authSelectionEligibility); ok {
+			return eligibility
+		}
+	}
+	return authSelectionEligibility{disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
+}
+
+// allowsBase applies request filters unrelated to credential availability.
+func (e authSelectionEligibility) allowsBase(auth *Auth) bool {
 	if auth == nil {
 		return false
 	}
@@ -76,6 +117,39 @@ func (e authSelectionEligibility) allows(auth *Auth) bool {
 		return false
 	}
 	return !e.disallowFreeAuth || !isFreeCodexAuth(auth)
+}
+
+func (e authSelectionEligibility) allows(auth *Auth) bool {
+	if !e.allowsBase(auth) {
+		return false
+	}
+	return e.availability == nil || e.availability(auth.ID)
+}
+
+// rejectsForDailyBudget reports an availability-gate rejection after base filtering.
+func (e authSelectionEligibility) rejectsForDailyBudget(auth *Auth) bool {
+	return e.availability != nil && e.allowsBase(auth) && !e.availability(auth.ID)
+}
+
+// dailyBudgetExhaustedForCandidates reports whether every immediately ready candidate is budget-gated.
+func (m *Manager) dailyBudgetExhaustedForCandidates(candidates []*Auth, routeModel string, eligibility authSelectionEligibility) bool {
+	if eligibility.availability == nil {
+		return false
+	}
+	// readyCount excludes cooldown and blocked credentials from budget classification.
+	readyCount := 0
+	for _, candidate := range candidates {
+		checkModel := m.selectionModelForAuth(candidate, routeModel)
+		blocked, _, _ := isAuthBlockedForModel(candidate, checkModel, time.Now())
+		if blocked {
+			continue
+		}
+		readyCount++
+		if !eligibility.rejectsForDailyBudget(candidate) {
+			return false
+		}
+	}
+	return readyCount > 0
 }
 
 func (m *Manager) syncSchedulerFromSnapshot(auths []*Auth) {
@@ -951,7 +1025,8 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
+	ctx = withAuthSelectionEligibility(ctx, eligibility)
 
 	m.mu.RLock()
 	selector := m.selector
@@ -962,6 +1037,8 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		return nil, nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}
 	candidates := make([]*Auth, 0, len(m.auths))
+	// baselineCandidates retain non-budget filters for exhaustion classification.
+	baselineCandidates := make([]*Auth, 0, len(m.auths))
 	modelKey := strings.TrimSpace(model)
 	// Always use base model name (without thinking suffix) for auth matching.
 	if modelKey != "" {
@@ -978,7 +1055,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
 		}
-		if !eligibility.allows(candidate) {
+		if !eligibility.allowsBase(candidate) {
 			continue
 		}
 		if _, used := tried[candidate.ID]; used {
@@ -987,10 +1064,19 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
+		baselineCandidates = append(baselineCandidates, candidate)
+		if !eligibility.allows(candidate) {
+			continue
+		}
 		candidates = append(candidates, candidate)
 	}
 	if len(candidates) == 0 {
+		// dailyBudgetExhausted distinguishes budget gating from ordinary no-auth errors.
+		dailyBudgetExhausted := m.dailyBudgetExhaustedForCandidates(baselineCandidates, model, eligibility)
 		m.mu.RUnlock()
+		if dailyBudgetExhausted {
+			return nil, nil, &Error{Code: "daily_budget_exhausted", Message: "daily budget exhausted", Retryable: false, HTTPStatus: http.StatusTooManyRequests}
+		}
 		return nil, nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	available, errAvailable := m.availableAuthsForRouteModel(candidates, provider, model, time.Now())
@@ -1123,7 +1209,8 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	if m.hasPluginScheduler() || !m.useSchedulerFastPath() {
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
+	ctx = withAuthSelectionEligibility(ctx, eligibility)
 	if strings.TrimSpace(model) != "" {
 		m.mu.RLock()
 		for _, candidate := range m.auths {
@@ -1176,7 +1263,8 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
+	ctx = withAuthSelectionEligibility(ctx, eligibility)
 
 	providerSet := make(map[string]struct{}, len(providers))
 	for _, provider := range providers {
@@ -1194,6 +1282,8 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	selector := m.selector
 	pluginScheduler := m.pluginScheduler
 	candidates := make([]*Auth, 0, len(m.auths))
+	// baselineCandidates retain non-budget filters for exhaustion classification.
+	baselineCandidates := make([]*Auth, 0, len(m.auths))
 	modelKey := strings.TrimSpace(model)
 	// Always use base model name (without thinking suffix) for auth matching.
 	if modelKey != "" {
@@ -1210,7 +1300,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
 		}
-		if !eligibility.allows(candidate) {
+		if !eligibility.allowsBase(candidate) {
 			continue
 		}
 		providerKey := executorKeyFromAuth(candidate)
@@ -1229,10 +1319,19 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
+		baselineCandidates = append(baselineCandidates, candidate)
+		if !eligibility.allows(candidate) {
+			continue
+		}
 		candidates = append(candidates, candidate)
 	}
 	if len(candidates) == 0 {
+		// dailyBudgetExhausted distinguishes budget gating from ordinary no-auth errors.
+		dailyBudgetExhausted := m.dailyBudgetExhaustedForCandidates(baselineCandidates, model, eligibility)
 		m.mu.RUnlock()
+		if dailyBudgetExhausted {
+			return nil, nil, "", &Error{Code: "daily_budget_exhausted", Message: "daily budget exhausted", Retryable: false, HTTPStatus: http.StatusTooManyRequests}
+		}
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	available, errAvailable := m.availableAuthsForRouteModel(candidates, "mixed", model, time.Now())
@@ -1302,7 +1401,8 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	if len(eligibleProviders) == 0 {
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.authSelectionEligibilityForRequest(ctx, opts)
+	ctx = withAuthSelectionEligibility(ctx, eligibility)
 	if strings.TrimSpace(model) != "" {
 		providerSet := make(map[string]struct{}, len(eligibleProviders))
 		for _, providerKey := range eligibleProviders {

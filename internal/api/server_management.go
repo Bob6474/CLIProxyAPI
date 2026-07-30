@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"os"
@@ -157,6 +158,9 @@ func (s *Server) registerManagementRoutes() {
 
 		mgmt.GET("/auth-files", s.mgmt.ListAuthFiles)
 		mgmt.GET("/auth-files/models", s.mgmt.GetAuthFileModels)
+		mgmt.GET("/daily-budget", s.mgmt.GetDailyBudget)
+		mgmt.PUT("/daily-budget", s.mgmt.PutDailyBudget)
+		mgmt.GET("/daily-budget-models", s.mgmt.GetDailyBudgetModels)
 		mgmt.GET("/model-definitions/:channel", s.mgmt.GetStaticModelDefinitions)
 		mgmt.GET("/auth-files/download", s.mgmt.DownloadAuthFile)
 		mgmt.POST("/auth-files", s.mgmt.UploadAuthFile)
@@ -281,6 +285,15 @@ func (s *Server) pluginResourceNoRoute(c *gin.Context) {
 	c.AbortWithStatus(http.StatusNotFound)
 }
 
+// serveDailyBudgetPage renders the standalone daily budget management view.
+func (s *Server) serveDailyBudgetPage(c *gin.Context) {
+	if !s.managementAvailable(c) {
+		return
+	}
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	c.String(http.StatusOK, dailyBudgetPageHTML)
+}
+
 func (s *Server) serveManagementControlPanel(c *gin.Context) {
 	cfg := s.cfg
 	if cfg == nil || cfg.Home.Enabled || cfg.RemoteManagement.DisableControlPanel {
@@ -308,5 +321,25 @@ func (s *Server) serveManagementControlPanel(c *gin.Context) {
 		}
 	}
 
-	c.File(filePath)
+	panel, errRead := os.ReadFile(filePath)
+	if errRead != nil {
+		log.WithError(errRead).Error("failed to read management control panel asset")
+		c.AbortWithStatus(http.StatusInternalServerError)
+		return
+	}
+	c.Data(http.StatusOK, "text/html; charset=utf-8", injectDailyBudgetPageLink(panel))
+}
+
+// injectDailyBudgetPageLink adds a persistent navigation entry without modifying the auto-updated panel asset.
+func injectDailyBudgetPageLink(panel []byte) []byte {
+	const marker = "</body>"
+	const link = `<script>(function(){var linkID='daily-budget-page-link';function addLink(){if(document.getElementById(linkID)||document.querySelector('a[href="/daily-budget.html"]'))return;var links=Array.from(document.querySelectorAll('a[href]'));var quota=links.find(function(item){return /(^|[\/#])quota(?:[/?#]|$)/i.test(item.getAttribute('href')||'')});var container=null;var template=quota;if(!template){var containers=Array.from(document.querySelectorAll('nav,[role="navigation"],[class]'));container=containers.find(function(item){return /nav|sidebar|menu/i.test(String(item.className))&&item.querySelectorAll('a[href]').length>1});template=container&&container.querySelector('a[href]')}var link=template?template.cloneNode(true):document.createElement('a');link.id=linkID;link.href='/daily-budget.html';link.setAttribute('aria-label','每日预算');var label=link.querySelector('.nav-label,[data-nav-label],[class*="label"]');if(label)label.textContent='每日预算';else link.appendChild(document.createTextNode('每日预算'));if(quota&&quota.parentNode)quota.parentNode.insertBefore(link,quota.nextSibling);else if(container)container.appendChild(link);else document.body.appendChild(link)}var observer=new MutationObserver(addLink);observer.observe(document.documentElement,{childList:true,subtree:true});addLink()})()</script>`
+	index := bytes.LastIndex(panel, []byte(marker))
+	if index < 0 {
+		return panel
+	}
+	out := make([]byte, 0, len(panel)+len(link))
+	out = append(out, panel[:index]...)
+	out = append(out, link...)
+	return append(out, panel[index:]...)
 }

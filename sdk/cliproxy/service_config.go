@@ -5,11 +5,61 @@ import (
 	"strings"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/watcher/synthesizer"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/budget"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/config"
 	log "github.com/sirupsen/logrus"
 )
+
+// dailyBudgetUsagePluginName replaces the single built-in budget usage plugin.
+const dailyBudgetUsagePluginName = "daily-budget"
+
+// newDailyBudgetConfig converts public configuration values into runtime budget input.
+func newDailyBudgetConfig(cfg *config.Config) budget.Config {
+	// runtimeConfig is independent from the configuration package after conversion.
+	runtimeConfig := budget.Config{
+		Credentials: make(map[string]budget.CredentialConfig),
+		Prices: budget.PricesConfig{
+			Models: make(map[string]budget.PriceConfig),
+		},
+	}
+	if cfg == nil {
+		return runtimeConfig
+	}
+	budgetConfig := cfg.DailyBudget
+	runtimeConfig.LedgerFile = budgetConfig.LedgerFile
+	for authID, credential := range budgetConfig.Credentials {
+		runtimeConfig.Credentials[authID] = budget.CredentialConfig{DailyLimitUSD: dailyBudgetDecimal(credential.DailyLimitUSD)}
+	}
+	runtimeConfig.Prices.Default = newDailyBudgetPriceConfig(budgetConfig.Prices.Default)
+	for model, price := range budgetConfig.Prices.Models {
+		runtimeConfig.Prices.Models[model] = newDailyBudgetPriceConfig(&price)
+	}
+	return runtimeConfig
+}
+
+// newDailyBudgetPriceConfig converts one four-bucket price definition.
+func newDailyBudgetPriceConfig(price *internalconfig.DailyBudgetPriceConfig) budget.PriceConfig {
+	if price == nil {
+		return budget.PriceConfig{}
+	}
+	return budget.PriceConfig{
+		Input:       dailyBudgetDecimal(price.Input),
+		CachedInput: dailyBudgetDecimal(price.CachedInput),
+		Output:      dailyBudgetDecimal(price.Output),
+		Reasoning:   dailyBudgetDecimal(price.Reasoning),
+	}
+}
+
+// dailyBudgetDecimal returns the original decimal text or an empty optional value.
+func dailyBudgetDecimal(value *internalconfig.DecimalConfigValue) string {
+	if value == nil {
+		return ""
+	}
+	return string(*value)
+}
 
 func (s *Service) applyConfigUpdate(newCfg *config.Config) {
 	s.applyConfigUpdateWithAuthSynthesis(context.Background(), newCfg, true)
@@ -103,6 +153,10 @@ func (s *Service) commitConfigUpdate(newCfg *config.Config) configCommit {
 		log.WithError(errValidate).Warn("rejected config update with invalid credential weights")
 		return configCommit{}
 	}
+	if errValidate := newCfg.ValidateDailyBudget(); errValidate != nil {
+		log.WithError(errValidate).Warn("rejected config update with invalid daily budget")
+		return configCommit{}
+	}
 
 	s.cfgMu.Lock()
 	s.cfg = newCfg
@@ -192,6 +246,27 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 	return ctx.Err() == nil
 }
 
+// applyDailyBudgetConfig updates future pricing and limits without replacing the startup ledger.
+func (s *Service) applyDailyBudgetConfig(cfg *config.Config) bool {
+	if s == nil || s.dailyBudget == nil || cfg == nil {
+		return true
+	}
+	// runtimeConfig is adjusted to keep the startup ledger stable through reloads.
+	runtimeConfig := newDailyBudgetConfig(cfg)
+	if runtimeConfig.LedgerFile != s.dailyBudgetLedgerFile {
+		log.WithFields(log.Fields{
+			"configured_ledger_file": runtimeConfig.LedgerFile,
+			"startup_ledger_file":    s.dailyBudgetLedgerFile,
+		}).Warn("ignoring daily budget ledger-file change until service restart")
+		runtimeConfig.LedgerFile = s.dailyBudgetLedgerFile
+	}
+	if errApply := s.dailyBudget.ApplyConfig(runtimeConfig); errApply != nil {
+		log.WithError(errApply).Warn("rejected daily budget runtime configuration")
+		return false
+	}
+	return true
+}
+
 func (s *Service) applyManagerConfig(ctx context.Context, commit configCommit) bool {
 	if s == nil || s.coreManager == nil || commit.cfg == nil {
 		return s != nil && commit.cfg != nil
@@ -200,6 +275,9 @@ func (s *Service) applyManagerConfig(ctx context.Context, commit configCommit) b
 		ctx = context.Background()
 	}
 	if errContext := ctx.Err(); errContext != nil {
+		return false
+	}
+	if !s.applyDailyBudgetConfig(commit.cfg) {
 		return false
 	}
 	routingState := normalizedRoutingRuntimeState(commit.cfg)

@@ -235,7 +235,7 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	providerKey := strings.ToLower(strings.TrimSpace(provider))
 	modelKey := canonicalModelKey(model)
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := authSelectionEligibilityFromContext(ctx, opts)
 	preferWebsocket := cliproxyexecutor.DownstreamWebsocket(ctx) && providerPrefersWebsocketTransport(providerKey) && pinnedAuthID == ""
 
 	s.mu.Lock()
@@ -251,11 +251,13 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	if shard == nil {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
+	// basePredicate retains every non-budget selection constraint for error classification.
+	basePredicate := scheduledAuthBasePredicate(eligibility, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
 	predicate := scheduledAuthPredicate(eligibility, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
 	if picked := shard.pickReadyLocked(preferWebsocket, strategy, predicate); picked != nil {
 		return picked, nil
 	}
-	return nil, shard.unavailableErrorLocked(provider, model, predicate)
+	return nil, shard.unavailableErrorLocked(provider, model, predicate, basePredicate, eligibility)
 }
 
 func providerPrefersWebsocketTransport(providerKey string) bool {
@@ -294,7 +296,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		return picked, providerKey, nil
 	}
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := authSelectionEligibilityFromContext(ctx, opts)
 	modelKey := canonicalModelKey(model)
 
 	s.mu.Lock()
@@ -312,13 +314,17 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
 		shard := providerState.ensureModelLocked(modelKey, time.Now())
+		// basePredicate retains every non-budget selection constraint for error classification.
+		basePredicate := scheduledAuthBasePredicate(eligibility, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
 		predicate := scheduledAuthPredicate(eligibility, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
 		if picked := shard.pickReadyLocked(false, strategy, predicate); picked != nil {
 			return picked, providerKey, nil
 		}
-		return nil, "", shard.unavailableErrorLocked("mixed", model, predicate)
+		return nil, "", shard.unavailableErrorLocked("mixed", model, predicate, basePredicate, eligibility)
 	}
 
+	// basePredicate retains every non-budget selection constraint for error classification.
+	basePredicate := scheduledAuthBasePredicate(eligibility, tried, "", strategy == schedulerStrategyWeightedRoundRobin)
 	predicate := scheduledAuthPredicate(eligibility, tried, "", strategy == schedulerStrategyWeightedRoundRobin)
 	candidateShards := make([]*modelScheduler, len(normalized))
 	bestPriority := 0
@@ -344,7 +350,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		}
 	}
 	if !hasCandidate {
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, basePredicate, eligibility)
 	}
 
 	if strategy == schedulerStrategyFillFirst {
@@ -358,7 +364,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 				return picked, providerKey, nil
 			}
 		}
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, basePredicate, eligibility)
 	}
 
 	cursorKey := strings.Join(normalized, ",") + ":" + modelKey
@@ -395,7 +401,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		if picked != nil && picked.meta != nil {
 			return picked.auth, picked.meta.providerKey, nil
 		}
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, basePredicate, eligibility)
 	}
 
 	weights := make([]int, len(normalized))
@@ -411,7 +417,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		segmentEnds[providerIndex] = totalWeight
 	}
 	if totalWeight == 0 {
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, basePredicate, eligibility)
 	}
 
 	startSlot := s.mixedCursors[cursorKey] % totalWeight
@@ -426,7 +432,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		}
 	}
 	if startProviderIndex < 0 {
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, basePredicate, eligibility)
 	}
 
 	slot := startSlot
@@ -450,12 +456,20 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		s.mixedCursors[cursorKey] = slot + 1
 		return picked, providerKey, nil
 	}
-	return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+	return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, basePredicate, eligibility)
+}
+
+// dailyBudgetExhaustedError creates the stable local quota exhaustion response.
+func dailyBudgetExhaustedError() error {
+	return &Error{Code: "daily_budget_exhausted", Message: "daily budget exhausted", Retryable: false, HTTPStatus: 429}
 }
 
 // mixedUnavailableErrorLocked synthesizes the mixed-provider cooldown or unavailable error.
-func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model string, predicate func(*scheduledAuth) bool) error {
+func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model string, predicate func(*scheduledAuth) bool, basePredicate func(*scheduledAuth) bool, eligibility authSelectionEligibility) error {
 	now := time.Now()
+	if s.dailyBudgetExhaustedLocked(providers, model, basePredicate, eligibility, now) {
+		return dailyBudgetExhaustedError()
+	}
 	total := 0
 	cooldownCount := 0
 	earliest := time.Time{}
@@ -488,10 +502,39 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	return &Error{Code: "auth_unavailable", Message: "no auth available"}
 }
 
-// scheduledAuthPredicate filters request-ineligible auths before scheduler state advances.
-func scheduledAuthPredicate(eligibility authSelectionEligibility, tried map[string]struct{}, pinnedAuthID string, requirePositiveWeight bool) func(*scheduledAuth) bool {
+// dailyBudgetExhaustedLocked reports whether every immediately selectable shard entry is budget-gated.
+func (s *authScheduler) dailyBudgetExhaustedLocked(providers []string, model string, basePredicate func(*scheduledAuth) bool, eligibility authSelectionEligibility, now time.Time) bool {
+	if eligibility.availability == nil {
+		return false
+	}
+	// readyCount excludes cooldown and blocked credentials from budget classification.
+	readyCount := 0
+	for _, providerKey := range providers {
+		providerState := s.providers[providerKey]
+		if providerState == nil {
+			continue
+		}
+		shard := providerState.ensureModelLocked(canonicalModelKey(model), now)
+		if shard == nil {
+			continue
+		}
+		for _, entry := range shard.entries {
+			if entry == nil || entry.state != scheduledStateReady || !basePredicate(entry) {
+				continue
+			}
+			readyCount++
+			if !eligibility.rejectsForDailyBudget(entry.auth) {
+				return false
+			}
+		}
+	}
+	return readyCount > 0
+}
+
+// scheduledAuthBasePredicate filters request-ineligible auths before availability checks.
+func scheduledAuthBasePredicate(eligibility authSelectionEligibility, tried map[string]struct{}, pinnedAuthID string, requirePositiveWeight bool) func(*scheduledAuth) bool {
 	return func(entry *scheduledAuth) bool {
-		if entry == nil || entry.auth == nil || !eligibility.allows(entry.auth) {
+		if entry == nil || entry.auth == nil || !eligibility.allowsBase(entry.auth) {
 			return false
 		}
 		if requirePositiveWeight && (entry.meta == nil || entry.meta.weight <= 0) {
@@ -506,6 +549,15 @@ func scheduledAuthPredicate(eligibility authSelectionEligibility, tried map[stri
 			}
 		}
 		return true
+	}
+}
+
+// scheduledAuthPredicate filters request-ineligible auths before scheduler state advances.
+func scheduledAuthPredicate(eligibility authSelectionEligibility, tried map[string]struct{}, pinnedAuthID string, requirePositiveWeight bool) func(*scheduledAuth) bool {
+	// basePredicate preserves the shared request filters before consulting the availability gate.
+	basePredicate := scheduledAuthBasePredicate(eligibility, tried, pinnedAuthID, requirePositiveWeight)
+	return func(entry *scheduledAuth) bool {
+		return basePredicate(entry) && eligibility.allows(entry.auth)
 	}
 }
 
@@ -878,8 +930,27 @@ func (m *modelScheduler) readyCountAtPriorityLocked(preferWebsocket bool, priori
 }
 
 // unavailableErrorLocked returns the correct unavailable or cooldown error for the shard.
-func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicate func(*scheduledAuth) bool) error {
+func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicate func(*scheduledAuth) bool, basePredicate func(*scheduledAuth) bool, eligibility authSelectionEligibility) error {
 	now := time.Now()
+	if eligibility.availability != nil {
+		// readyCount excludes cooldown and blocked credentials from budget classification.
+		readyCount := 0
+		// allBudgetRejected requires every immediately selectable credential to fail the gate.
+		allBudgetRejected := true
+		for _, entry := range m.entries {
+			if entry == nil || entry.state != scheduledStateReady || !basePredicate(entry) {
+				continue
+			}
+			readyCount++
+			if !eligibility.rejectsForDailyBudget(entry.auth) {
+				allBudgetRejected = false
+				break
+			}
+		}
+		if readyCount > 0 && allBudgetRejected {
+			return dailyBudgetExhaustedError()
+		}
+	}
 	total, cooldownCount, earliest := m.availabilitySummaryLocked(predicate)
 	if total == 0 {
 		return &Error{Code: "auth_not_found", Message: "no auth available"}

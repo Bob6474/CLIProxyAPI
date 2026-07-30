@@ -583,6 +583,60 @@ func TestSchedulerPick_MixedProvidersPrefersHighestPriorityTier(t *testing.T) {
 	}
 }
 
+func TestManagerCredentialAvailabilityGateFiltersSchedulerAndLegacySelection(t *testing.T) {
+	manager := NewManager(nil, &WeightedRoundRobinSelector{}, nil)
+	manager.executors["gemini"] = schedulerTestExecutor{}
+	manager.executors["claude"] = schedulerTestExecutor{provider: "claude"}
+	for _, candidate := range []*Auth{
+		{ID: "budget-exhausted", Provider: "gemini", Attributes: map[string]string{AttributeWeight: "100"}},
+		{ID: "available", Provider: "gemini", Attributes: map[string]string{AttributeWeight: "1"}},
+		{ID: "mixed-exhausted", Provider: "claude", Attributes: map[string]string{AttributeWeight: "100"}},
+	} {
+		if _, errRegister := manager.Register(context.Background(), candidate); errRegister != nil {
+			t.Fatalf("Register(%s) error = %v", candidate.ID, errRegister)
+		}
+	}
+
+	manager.SetCredentialAvailability(func(authID string) bool {
+		return authID == "available"
+	})
+	selected, _, errPick := manager.pickNext(context.Background(), "gemini", "", cliproxyexecutor.Options{}, nil)
+	if errPick != nil {
+		t.Fatalf("scheduler pickNext() error = %v", errPick)
+	}
+	if selected == nil || selected.ID != "available" {
+		t.Fatalf("scheduler pickNext() auth = %#v, want available", selected)
+	}
+
+	selected, _, provider, errPick := manager.pickNextMixed(context.Background(), []string{"gemini", "claude"}, "", cliproxyexecutor.Options{}, nil)
+	if errPick != nil {
+		t.Fatalf("mixed scheduler pickNextMixed() error = %v", errPick)
+	}
+	if selected == nil || selected.ID != "available" || provider != "gemini" {
+		t.Fatalf("mixed scheduler result = %#v/%q, want available/gemini", selected, provider)
+	}
+
+	manager.SetCredentialAvailability(func(string) bool { return false })
+	_, _, errPick = manager.pickNext(context.Background(), "gemini", "", cliproxyexecutor.Options{}, nil)
+	assertDailyBudgetExhausted(t, errPick)
+	_, _, _, errPick = manager.pickNextMixed(context.Background(), []string{"gemini", "claude"}, "", cliproxyexecutor.Options{}, nil)
+	assertDailyBudgetExhausted(t, errPick)
+
+	manager.SetPluginScheduler(&fakePluginScheduler{})
+	_, _, errPick = manager.pickNext(context.Background(), "gemini", "", cliproxyexecutor.Options{}, nil)
+	assertDailyBudgetExhausted(t, errPick)
+	_, _, _, errPick = manager.pickNextMixed(context.Background(), []string{"gemini", "claude"}, "", cliproxyexecutor.Options{}, nil)
+	assertDailyBudgetExhausted(t, errPick)
+}
+
+func assertDailyBudgetExhausted(t *testing.T, err error) {
+	t.Helper()
+	var authErr *Error
+	if !errors.As(err, &authErr) || authErr.Code != "daily_budget_exhausted" || authErr.HTTPStatus != http.StatusTooManyRequests || authErr.Retryable {
+		t.Fatalf("error = %#v, want non-retryable daily_budget_exhausted 429", err)
+	}
+}
+
 func TestManager_PickNextMixed_UsesWeightedProviderRotationBeforeCredentialRotation(t *testing.T) {
 	t.Parallel()
 

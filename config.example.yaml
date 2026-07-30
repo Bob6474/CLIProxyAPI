@@ -44,6 +44,25 @@ api-keys:
 # Enable debug logging
 debug: false
 
+# Optional daily spending limits per stable credential AuthID. Prices are USD per 1M tokens.
+# daily-budget:
+#   ledger-file: "./data/daily-budget.json"
+#   credentials:
+#     credential-auth-id-a:
+#       daily-limit-usd: "10.00"
+#   prices:
+#     default:
+#       input: "2.50"
+#       cached-input: "1.25"
+#       output: "10.00"
+#       reasoning: "10.00"
+#     models:
+#       gpt-5:
+#         input: "1.25"
+#         cached-input: "0.125"
+#         output: "10.00"
+#         reasoning: "10.00"
+
 # Enable pprof HTTP debug server (host:port). Keep it bound to localhost for safety.
 pprof:
   enable: false
